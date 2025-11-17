@@ -5,16 +5,22 @@ use crate::trading::{CurrentHoldingPerPrice, MatchedOrders, OrderStatus};
 
 use super::{Instrument, Order, PriceColumns, TradeRequest};
 use crate::utils::{add_each, get_timestamp_ms, match_at_price_level};
+use crossbeam::atomic::AtomicCell;
+use dashmap::DashMap;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::vec;
-use tokio::sync::Mutex;
+
+pub struct MutableWrapper<T: std::fmt::Debug>(AtomicCell<T>);
+
 //  Table columns ->  HashMap<asset (BTC-USD), { asks,bids, spread,orders }>
-pub type OrderTable = HashMap<Instrument, PriceColumns>;
-#[derive(Debug)]
+pub type OrderTable = DashMap<Instrument, PriceColumns>;
+
+#[derive(Debug, Clone)]
 pub struct OrderBook<'a> {
     pub exchange: &'a str,
-    pub asset_order_table: OrderTable,
+    pub asset_order_table: Arc<OrderTable>,
 }
 
 impl<'a> OrderBook<'a> {
@@ -25,20 +31,20 @@ impl<'a> OrderBook<'a> {
     pub fn new(exchange_name: &'a str) -> Self {
         Self {
             exchange: exchange_name,
-            asset_order_table: HashMap::default(),
+            asset_order_table: Arc::default(),
         }
     }
 
-    pub fn add_asset(&mut self, name: Instrument) {
+    pub fn add_asset(&self, name: Instrument) {
         if !self.asset_order_table.contains_key(&name) {
             self.asset_order_table.entry(name).or_default();
         }
     }
 
-    pub fn add_order(&mut self, mut order: Order, asset: &Instrument) {
+    pub fn add_order(&self, mut order: Order, asset: &Instrument) {
         if let Some(mut table) = self.asset_order_table.get_mut(asset) {
-            add_each(table, &mut order);
-            table.orders.lock().unwrap().push_back(order);
+            add_each(&mut table, &mut order);
+            table.orders.push_back(order);
 
             table.update_spread_and_mid_price();
         }
@@ -52,28 +58,19 @@ impl<'a> OrderBook<'a> {
 // -----------------ORDER_MATCHING LOGIC--------------------------------------------------------- //
 
 impl<'a> OrderBook<'a> {
-    pub async fn match_orders(
-        &mut self,
-        assets: &Instrument,
-        external_collection: Arc<Mutex<OrderBook<'a>>>,
-    ) {
+    pub async fn match_orders(&self, external_collection: Arc<OrderBook<'a>>) {
         // extend our assert_table with the other another one from a different exchange
 
-        let mut external_collection = external_collection.lock().await;
+        for mut external_table in external_collection.asset_order_table.iter_mut() {
+            let (assets, extern_asset_table) = external_table.pair_mut();
 
-        let external_table = external_collection.asset_order_table.get_mut(assets);
+            if let (Some(mut asset_table)) = self.asset_order_table.get_mut(assets) {
+                use TradeRequest::*;
+                let mut orders_to_remove = Vec::new();
+                let mut orders_to_update = Vec::new();
+                let mut history_to_add = Vec::new();
 
-        let table = self.asset_order_table.get_mut(assets);
-
-        if let (Some(asset_table), Some(extern_asset_table)) = (table, external_table) {
-            use TradeRequest::*;
-            let mut orders_to_remove = Vec::new();
-            asset_table
-                .orders
-                .lock()
-                .unwrap()
-                .iter_mut()
-                .for_each(|mut order| {
+                for order in asset_table.orders.iter_mut() {
                     let mut remaining_qty = order.quantity;
                     let price: OrderedFloat<f32> = order.price.into();
                     if order.remaining_qty > 0 {
@@ -137,6 +134,7 @@ impl<'a> OrderBook<'a> {
                             "{:#?}  partially completed with the following trade matches {:#?}",
                             order, order.filled_with
                         );
+                        orders_to_update.push(order.clone());
                     }
                     if remaining_qty == 0
                         && !order.filled_with.is_empty()
@@ -154,30 +152,35 @@ impl<'a> OrderBook<'a> {
                         );
                         // remove the existing value in place
                         let completed = std::mem::take(order);
-                        asset_table.history.push_back(completed);
+                        history_to_add.push(completed);
                     }
-                });
-            for order_to_remove in orders_to_remove {
-                let mut lock = asset_table.orders.lock().unwrap();
-                if let Some(index) = lock.iter().position(|o| o.id == order_to_remove) {
-                    lock.remove(index);
                 }
+
+                for order_to_remove in orders_to_remove {
+                    asset_table.orders.retain(|o| o.id != order_to_remove)
+                }
+
+                for order in orders_to_update {
+                    if let Some(existing_order) =
+                        asset_table.orders.iter_mut().find(|o| o.id == order.id)
+                    {
+                        *existing_order = order;
+                    }
+                }
+
+                asset_table.history.extend(history_to_add);
+
+                asset_table.update_spread_and_mid_price();
+                // remove all used items
+                asset_table
+                    .bids
+                    .retain(|_, holding| holding.total_quantity != 0);
+                asset_table
+                    .asks
+                    .retain(|_, holding| holding.total_quantity != 0);
+
+                asset_table.orders.retain(|ord| ord.quantity > 0)
             }
-
-            asset_table.update_spread_and_mid_price();
-            // remove all used items
-            asset_table
-                .bids
-                .retain(|_, holding| holding.total_quantity != 0);
-            asset_table
-                .asks
-                .retain(|_, holding| holding.total_quantity != 0);
-
-            asset_table
-                .orders
-                .lock()
-                .unwrap()
-                .retain(|ord| ord.quantity > 0)
         }
     }
 }

@@ -1,15 +1,18 @@
 use ordered_float::OrderedFloat;
 use serde::de::DeserializeOwned;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     exchanges::{Returnable, EXCHANGES},
     trading::{
-        CurrentHoldingPerPrice, Order, OrderBook, OrderStatus, PriceColumns, PriceRow, TradeRequest,
+        CurrentHoldingPerPrice, Instrument, Order, OrderBook, OrderStatus, PriceColumns, PriceRow,
+        TradeRequest,
     },
+    ui::app::{add_logs, App},
 };
 
-use futures_util::{stream::SplitStream, SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use futures_util::{stream::SplitStream, FutureExt, SinkExt, StreamExt};
+use tokio::{net::TcpStream, task::JoinHandle};
 use tokio_tungstenite::{
     connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream,
 };
@@ -94,8 +97,9 @@ fn create_new_holding(
 use crate::trading::MininalOrder;
 use std::{
     collections::VecDeque,
+    future::Future,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 /// Generates a  unique timestamp  to use an id
@@ -137,17 +141,19 @@ pub fn match_at_price_level(
 }
 
 pub async fn fetch_bids_and_asks<T: Returnable + DeserializeOwned + std::fmt::Debug>(
-    reader: Arc<Mutex<ReaderStream>>,
-    order_book: Arc<Mutex<OrderBook<'_>>>,
-) -> anyhow::Result<()> {
-    if let Some(Ok(Message::Text(message))) = reader.lock().await.next().await {
+    reader: &mut ReaderStream,
+    mut order_book: Arc<OrderBook<'_>>,
+) -> color_eyre::Result<String> {
+    use tokio::time::timeout;
+    let mut msg = String::new();
+    if let Some(Ok(Message::Text(message))) = reader.next().await {
         let json: T = serde_json::from_str(&message)?;
 
         if let (Some((asks, bids)), Some(instrument_name)) =
             (json.asks_bids_pair(), json.instrument_name())
         {
             let instra = instrument_name.clone();
-            order_book.lock().await.add_asset(instra);
+            order_book.add_asset(instra);
             let ask_pairs = asks.iter();
             let bids_pairs = bids.iter();
             let mut bids_count = 0;
@@ -155,57 +161,71 @@ pub async fn fetch_bids_and_asks<T: Returnable + DeserializeOwned + std::fmt::De
             for (asking_price, quantity) in ask_pairs {
                 let ask_order = Order::new(*asking_price, *quantity as i32, TradeRequest::Ask);
 
-                order_book
-                    .lock()
-                    .await
-                    .add_order(ask_order, &instrument_name);
+                order_book.add_order(ask_order, &instrument_name);
                 ask_count += 1;
             }
 
             for (biding_price, bid_quantity) in bids_pairs {
                 let bid_order = Order::new(*biding_price, *bid_quantity as i32, TradeRequest::Bid);
-                order_book
-                    .lock()
-                    .await
-                    .add_order(bid_order, &instrument_name);
+                order_book.add_order(bid_order, &instrument_name);
                 bids_count += 1;
             }
 
-            println!(
+            let message = format!(
                 "+{ask_count} asks and + {bids_count} from {}",
-                order_book.lock().await.exchange
+                order_book.exchange
             );
+            // add logs
+            msg.push_str(&message)
         }
     }
 
-    Ok(())
+    Ok(msg)
 }
 
 pub async fn create_connection(
     exchange_name: &str,
-    asset: Option<&str>,
-) -> anyhow::Result<Arc<Mutex<ReaderStream>>> {
-    let mut map = EXCHANGES.lock().await;
+    cancel: Arc<CancellationToken>,
+    assets: &[&str],
+) -> anyhow::Result<(ReaderStream, String, JoinHandle<()>)> {
+    if let Some(mut exchange) = EXCHANGES.get_mut(exchange_name) {
+        let instruments = exchange.get_instruments(assets.to_vec()).await?;
 
-    if let Some(exchange) = map.get_mut(exchange_name) {
+        let exchange_type = exchange.exchange_type();
         let mut init_message = exchange.init_message();
-        if let Some(asset_name) = asset {
-            init_message.add_asset(asset_name)
+
+        for asset_name in instruments.iter().skip(10).take(50) {
+            let name = asset_name.to_exchange_asset_str(exchange_type);
+            init_message.add_asset(&name)
         }
 
         let init_message_json = init_message.to_json()?;
+
         let url = exchange.get_url();
         let name = exchange.get_name();
-        println!("connection to {name} exchange");
+        let log_msg = format!("connection to {name} exchange");
+
         let (stream, _) = connect_async(url).await?;
         let (mut writer, mut reader) = stream.split();
 
         let msg = Message::Text(init_message_json);
 
         writer.send(msg).await?;
-        let clonable_reader = Arc::new(Mutex::new(reader));
+        let exchange_name = name.to_ascii_lowercase();
+        let heart_beart = tokio::spawn(async move {
+            while !cancel.is_cancelled() {
+                // this is a static value, no panics
+                let heartbeat_msg = exchange.heart_beat().expect("failed to get message");
+                writer
+                    .send(tokio_tungstenite::tungstenite::Message::Text(heartbeat_msg))
+                    .await
+                    .expect("failed to send");
 
-        return Ok(clonable_reader);
+                tokio::time::sleep(Duration::from_secs(5)).await
+            }
+        });
+
+        return Ok((reader, log_msg, heart_beart));
     }
 
     Err(anyhow::anyhow!("unknown exchange name"))

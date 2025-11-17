@@ -1,46 +1,83 @@
+use color_eyre::eyre;
+
 use lib::{
     exchanges::{DeribitResponse, OkexResponse},
-    trading::{Instrument, OrderBook},
-    utils::{create_connection, fetch_bids_and_asks},
+    trading::OrderBook,
+    ui::app::*,
+    utils::{create_connection, fetch_bids_and_asks, ReaderStream},
 };
 use std::sync::Arc;
-use tokio::{select, sync::Mutex};
 
+use tokio_util::sync::CancellationToken;
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     console_subscriber::init();
-    let deribit_order_book = Arc::new(Mutex::new(OrderBook::new("deribit")));
-    let okex_order_book = Arc::new(Mutex::new(OrderBook::new("okex"))); // default instrument here is same as okex_one ()
-    let deribit_reader = create_connection("deribit", None).await?;
-    let okex_reader = create_connection("okex", Some("BTC-USD-240510-66000-C")).await?;
-    loop {
-        let (deribit_reader_clone, okex_reader_clone) =
-            (deribit_reader.clone(), okex_reader.clone());
-        let (deribit_order_book_clone, okex_order_book_clone) =
-            (deribit_order_book.clone(), okex_order_book.clone());
-        let task = fetch_bids_and_asks::<OkexResponse>(okex_reader_clone, okex_order_book_clone);
+    init_error_hooks()?;
+    let cancel: Arc<CancellationToken> = std::sync::Arc::default();
+    let deribit_order_book = Arc::new(OrderBook::new("deribit"));
+    let okex_order_book = Arc::new(OrderBook::new("okex"));
+    let pairs = vec!["BTC-USD"];
+    let (mut deribit_reader, _msgs, _deribit_heartbeart) =
+        create_connection("deribit", cancel.clone(), &pairs).await?;
 
+    let mut app = App::new(
+        (
+            deribit_order_book.asset_order_table.clone(),
+            okex_order_book.asset_order_table.clone(),
+        ),
+        cancel.clone(),
+    );
+    let (mut okex_reader, _msgs, _okex_heatbeat) =
+        create_connection("okex", cancel.clone(), &pairs).await?;
+    let cancel_token = cancel.clone();
+
+    // run the UI in the separate thread
+    tokio::task::spawn_blocking(move || {
+        let mut terminal = init_terminal()?;
+        app.run(&mut terminal)?;
+        restore_terminal()?;
+        Ok::<(), eyre::Error>(())
+    });
+
+    let _ = handle_trading(
+        &mut okex_reader,
+        &mut deribit_reader,
+        cancel_token,
+        (deribit_order_book, okex_order_book),
+    )
+    .await;
+    Ok(())
+}
+type StreamReader = ReaderStream;
+type OrderBookCollection<'a> = Arc<OrderBook<'a>>;
+type OrderBooksCollections<'a> = (OrderBookCollection<'a>, OrderBookCollection<'a>);
+
+async fn handle_trading(
+    okex_reader: &mut StreamReader,
+    deribit_reader: &mut StreamReader,
+    cancel_token: Arc<CancellationToken>,
+    order_books_cols: OrderBooksCollections<'_>,
+) -> anyhow::Result<()> {
+    while !cancel_token.is_cancelled() {
+        let (deribit_order_book, okex_order_book) = order_books_cols.clone();
+
+        let task = fetch_bids_and_asks::<OkexResponse>(okex_reader, okex_order_book.clone());
         let task_o =
-            fetch_bids_and_asks::<DeribitResponse>(deribit_reader_clone, deribit_order_book_clone); // on we add
+            fetch_bids_and_asks::<DeribitResponse>(deribit_reader, deribit_order_book.clone());
 
-        // fetch data simultaneously also order match accross whenever a fetch in completed
-        select! {
-             _ = task_o => {
-                 let mut deribit_ob = deribit_order_book.lock().await;
-                 let mut instrument = Instrument::from_exchange_string("BTC-10MAY24-66000-C",lib::exchanges::ExchangeType::Delibris)?;
-                  instrument.asset.push_str("-USD");
+        tokio::select! {
+               Ok(msgs) = task_o => {
+                 add_logs(msgs);
+             deribit_order_book.match_orders(okex_order_book.clone()).await;
+              }
 
-                 deribit_ob.match_orders(&instrument,okex_order_book.clone()).await
+               Ok(queues) =  task => {
+                    add_logs(queues);
+                  okex_order_book.match_orders(deribit_order_book.clone()).await;
 
-             }
-
-              _ =  task => {
-
-                let mut okex_ob = okex_order_book.lock().await;
-                   let instrument = Instrument::from_exchange_string("BTC-USD-240510-66000-C",lib::exchanges::ExchangeType::Okex)?;
-                  okex_ob.match_orders(&instrument.to_singular_asset(),deribit_order_book.clone()).await
-             }
+              }
 
         }
     }
+    Ok(())
 }

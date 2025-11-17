@@ -6,7 +6,7 @@ use super::{MessageExtendable, Returnable};
 use anyhow::{ensure, Ok};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct OkexInitMessage {
     op: String,
     args: Vec<OkexInitMessageArg>,
@@ -15,16 +15,33 @@ impl Default for OkexInitMessage {
     fn default() -> Self {
         Self {
             op: String::from("subscribe"),
-            args: vec![OkexInitMessageArg::default()],
+            args: vec![],
         }
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OkexHeartBeat {
+    Ping,
+}
+
+impl MessageExtendable for OkexHeartBeat {
+    fn add_asset(&mut self, asset: &str) {
+        todo!()
+    }
+
+    fn to_json(&self) -> anyhow::Result<String> {
+        let json = serde_json::to_string(self)?;
+        Ok(json)
+    }
+}
 impl MessageExtendable for OkexInitMessage {
     fn add_asset(&mut self, asset: &str) {
-        if let Some(arg) = self.args.get_mut(0) {
-            arg.add_asset(asset)
-        }
+        let mut default = OkexInitMessageArg::default();
+        default.add_asset(asset);
+
+        self.args.push(default);
     }
 
     fn to_json(&self) -> anyhow::Result<String> {
@@ -178,4 +195,18 @@ fn parsing_between_string_and_instrument_okex_works() -> anyhow::Result<()> {
     let instr_to_str = inst.to_exchange_asset_str(crate::exchanges::ExchangeType::Okex);
     assert_eq!(instr_to_str, asset);
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OkexInstrumentResponse {
+    #[serde(alias = "instId")]
+    pub instrument: String,
+    inst_family: String,
+}
+
+impl OkexInstrumentResponse {
+    pub fn get_instrument(&self) -> Option<Instrument> {
+        string_to_instrument_okex(&self.instrument).ok()
+    }
 }

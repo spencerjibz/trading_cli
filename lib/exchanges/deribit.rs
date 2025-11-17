@@ -1,6 +1,8 @@
-
 use super::{MessageExtendable, Returnable};
-use crate::trading::{Instrument, InstrumentType};
+use crate::{
+    exchanges::{deribit, ExchangeType, Exchanges},
+    trading::{Instrument, InstrumentType},
+};
 use anyhow::{ensure, Ok};
 use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Debug)]
@@ -21,10 +23,19 @@ pub struct DeribitResponseData {
     pub instrument_name: String,
 }
 
-#[derive(Serialize)]
-pub struct DeribitInitMessage {
+#[derive(Serialize, Debug)]
+pub struct DeribitMessage<Params> {
     method: String,
-    params: DeribitInitMessageParams,
+    params: Params,
+}
+
+pub(crate) type DeribitInitMessage = DeribitMessage<DeribitInitMessageParams>;
+
+pub type DeribitHeartBeat = DeribitMessage<()>;
+impl Default for DeribitHeartBeat {
+    fn default() -> Self {
+        Self { method: "public/test".to_owned(), params: Default::default() }
+    }
 }
 
 impl Default for DeribitInitMessage {
@@ -46,8 +57,19 @@ impl MessageExtendable for DeribitInitMessage {
         Ok(json)
     }
 }
-#[derive(Serialize)]
-struct DeribitInitMessageParams {
+
+impl MessageExtendable for DeribitHeartBeat {
+    fn add_asset(&mut self, asset: &str) {
+        todo!()
+    }
+
+    fn to_json(&self) -> anyhow::Result<String> {
+        let json = serde_json::to_string(&self)?;
+        Ok(json)
+    }
+}
+#[derive(Serialize, Debug)]
+pub struct DeribitInitMessageParams {
     channels: Vec<String>,
     jsonrpc: String,
     id: i32,
@@ -55,9 +77,8 @@ struct DeribitInitMessageParams {
 
 impl MessageExtendable for DeribitInitMessageParams {
     fn add_asset(&mut self, asset: &str) {
-        if let Some(value) = self.channels.get_mut(0) {
-            *value = format!("book.{}.none.20.100ms", asset);
-        }
+        let value = format!("book.{}.none.20.100ms", asset);
+        self.channels.push(value);
     }
 
     fn to_json(&self) -> anyhow::Result<String> {
@@ -69,7 +90,7 @@ impl MessageExtendable for DeribitInitMessageParams {
 impl Default for DeribitInitMessageParams {
     fn default() -> Self {
         Self {
-            channels: vec!["book.BTC-10MAY24-66000-C.none.20.100ms".to_owned()],
+            channels: vec![],
             jsonrpc: String::from("2.0"),
             id: 0,
         }
@@ -121,7 +142,7 @@ impl Returnable for DeribitResponse {
         {
             let name = instrument_name;
             let instrument =
-                Instrument::from_exchange_string(name, super::ExchangeType::Delibris).unwrap();
+                Instrument::from_exchange_string(name, super::ExchangeType::Deribit).unwrap();
             return Some(instrument);
         }
         None
@@ -167,8 +188,34 @@ fn parsing_between_string_and_instrument_deribit_works() -> anyhow::Result<()> {
     let inst = string_to_instrument_deribit(asset)?;
     assert_eq!(inst, expected);
 
-    let instr_to_str = inst.to_exchange_asset_str(crate::exchanges::ExchangeType::Delibris);
+    let instr_to_str = inst.to_exchange_asset_str(crate::exchanges::ExchangeType::Deribit);
     assert_eq!(instr_to_str, asset);
 
+    let mut deribit = Exchanges::Deribit(
+        "wss://www.deribit.com/ws/api/v2",
+        "",
+        DeribitInitMessage::default(),
+    );
+    let init_message = deribit.init_message();
+    let str = init_message.to_json()?;
+    println!("{}", str);
+
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeribitInstrumentResponse {
+    price_index: String,
+    instrument_name: String,
+}
+
+impl DeribitInstrumentResponse {
+    pub fn get_instrument(&self) -> Option<Instrument> {
+        string_to_instrument_deribit(&self.instrument_name)
+            .ok()
+            .map(|mut map| {
+                map.asset = self.price_index.to_ascii_uppercase().replace("_", "-");
+                map
+            })
+    }
 }

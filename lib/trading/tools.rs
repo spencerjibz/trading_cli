@@ -139,7 +139,7 @@ pub struct PriceColumns {
     pub asks: PriceRow,
     pub spread: f32,
     pub midprice: f32, //
-    pub orders: Arc<Mutex<VecDeque<Order>>>,
+    pub orders: VecDeque<Order>,
     pub history: VecDeque<Order>, // all completed trades
     pub exchange_name: String,
 }
@@ -213,7 +213,7 @@ impl Instrument {
     ) -> anyhow::Result<Instrument> {
         use ExchangeType::*;
         match exchange_type {
-            Delibris => string_to_instrument_deribit(input_str),
+           Deribit => string_to_instrument_deribit(input_str),
 
             Okex => string_to_instrument_okex(input_str),
         }
@@ -222,7 +222,7 @@ impl Instrument {
     pub fn to_exchange_asset_str(&self, exchange_type: ExchangeType) -> String {
         use ExchangeType::*;
         match exchange_type {
-            Delibris => format!(
+            Deribit => format!(
                 "{}-{}-{}-{}",
                 self.asset,
                 self.expiration_date.format("%d%h%y"),
